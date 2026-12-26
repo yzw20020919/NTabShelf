@@ -66,7 +66,7 @@ def capture(name):
 
 
 def steps():
-    path = base.parent / "dist" / "ntab_shelf-1.0.0-GPL.zip"
+    path = base.parent / "dist" / "ntab_shelf-1.1.1-GPL.zip"
     assert bpy.ops.preferences.addon_install(filepath=str(path), overwrite=True) == {'FINISHED'}
     assert bpy.ops.preferences.addon_enable(module="ntab_shelf") == {'FINISHED'}
     addon = sys.modules['ntab_shelf']
@@ -75,12 +75,12 @@ def steps():
     print("found", list(addon._catalog), "unsupported", addon._unsupported,flush=True)
     assert not addon._unsupported and len(addon._catalog) == 18
     assert not listed("UV 工具") and not listed("网格工具") and not listed("RIG Setup")
-    assert listed('Item') and listed('插件架')
+    assert listed('Item') and listed(addon.panels.CATEGORY)
     assert 'poll' not in vars(builtin)
     call(ops.open)
     yield 0.4
     print("active", region.active_panel_category, flush=True)
-    assert region.active_panel_category == '插件架'
+    assert region.active_panel_category == addon.panels.CATEGORY
     capture('shelf')
     call(ops.control, action='PIN', target='UV 工具')
     call(ops.control, action='PIN', target='网格工具')
@@ -98,7 +98,7 @@ def steps():
     yield 0.3
     call(ops.open)
     yield 0.45
-    assert area.spaces.active.show_region_ui and region.active_panel_category == "插件架"
+    assert area.spaces.active.show_region_ui and region.active_panel_category == addon.panels.CATEGORY
     capture('pinned')
     win = bpy.context.window
     field = dict(x=region.x + region.width // 2, y=area.y + area.height - 158)
@@ -127,7 +127,7 @@ def steps():
     assert addon._pins(addon._prefs()) == {'UV 工具', '网格工具'}
     call(ops.open, target="编辑工具")
     yield 1.55
-    assert addon._notice == '编辑工具' and region.active_panel_category == "插件架"
+    assert addon._notice == '编辑工具' and region.active_panel_category == addon.panels.CATEGORY
     call(ops.control, action='RESTORE')
     yield 0.35
     assert listed("UV 工具") and listed("RIG Setup") and listed('网格工具')
@@ -143,7 +143,7 @@ def steps():
     win.event_simulate(type='N', value='RELEASE', ctrl=True, alt=True, **xy)
     yield 0.25
     capture('quick')
-    assert {item[0] for item in addon._search_items} == set(addon._catalog) | {'插件架'}
+    assert {item[0] for item in addon._search_items} == set(addon._catalog) | {addon.panels.CATEGORY}
     for key in 'RIG':
         win.event_simulate(type=key, value='PRESS', unicode=key.lower(), **xy)
         win.event_simulate(type=key, value='RELEASE', **xy)
@@ -161,7 +161,7 @@ def steps():
     assert 'Late' not in addon._catalog and 'poll' not in vars(late)
     assert bpy.ops.preferences.addon_disable(module="ntab_shelf") == {'FINISHED'}
     yield 0.3
-    assert not listed('插件架') and listed("RIG Setup") and listed("网格工具")
+    assert not listed(addon.panels.CATEGORY) and listed("RIG Setup") and listed("网格工具")
     assert child.is_registered and sub.is_registered and vars(normal)['poll'] is orig_poll
     assert 'poll' not in vars(main) and 'poll' not in vars(plain)
     assert not hasattr(bpy.context.window_manager, 'nts_query')

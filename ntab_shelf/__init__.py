@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 bl_info = {
-    "name": "插件架 · NTab Shelf",
-    "description": "整理 3D 视图右侧的插件标签，支持搜索、分组固定、临时打开和全部恢复",
+    "name": "NTab Shelf",
+    "description": "Organize sidebar tabs and manage installed add-ons",
     "author": "NTab Shelf contributors",
-    "version": (1, 0, 0),
+    "version": (1, 1, 1),
     "blender": (5, 1, 0),
-    "location": "3D View > 插件架 | Ctrl Alt N",
+    "location": "3D View > NTab Shelf / Ctrl Alt N",
     "category": "Interface",
 }
 
@@ -13,9 +13,16 @@ import bpy
 from bpy.props import BoolProperty, CollectionProperty, EnumProperty, StringProperty
 from bpy.types import AddonPreferences, Menu, Operator, Panel, PropertyGroup
 
-from . import panels
+from . import i18n, manager, panels
+from .i18n import CTX, T, tip, translated, tab_name
 
-_DEFAULT = "常用"
+_DEFAULT = "常用"  # Persistent ID used by 1.0, independent of the interface language.
+
+
+def _group_name(name):
+    return T("Favorites") if name == _DEFAULT else name
+
+
 _catalog = {}
 _unsupported = set()
 _temporary = ""
@@ -48,24 +55,33 @@ def _sync(*, force=True):
     if prefs is None:
         return
     tabs, children = panels.scan()
+    if bpy.context.window_manager.nts_manager_open and manager.update(tabs, force=force):
+        _redraw()
     if _temporary not in tabs:
         _temporary = ""
     visible = _pins(prefs) | {_temporary}
-    signature = (prefs.compact, frozenset(visible),
+    signature = (i18n.language_key(), prefs.compact, frozenset(visible),
                  frozenset((name, c) for name, roots in tabs.items() for c in roots),
                  frozenset((key, c) for key, items in children.items() for c in items))
     if not force and signature == _signature:
         return
+    i18n.index_tabs(tabs)
     hidden = set(tabs) - visible if prefs.compact else set()
     _unsupported = panels.apply(tabs, children, hidden, retry=force,
                                 restore=not prefs.compact)
-    _catalog = {
-        name: " ".join([name] + [str(getattr(c, 'bl_label', '')) + " " + c.__module__
-                                  for c in roots]).casefold()
-        for name, roots in tabs.items()
-    }
+    _catalog = {name: tuple((str(getattr(cls, 'bl_label', '')),
+                            getattr(cls, 'bl_translation_context', None), cls.__module__)
+                           for cls in roots)
+                for name, roots in tabs.items()}
     _signature = signature
     _redraw()
+
+
+def _search_words(name):
+    words = [name, tab_name(name)]
+    for label, ctx, module in _catalog[name]:
+        words.extend((label, translated(label, ctx), module))
+    return " ".join(words).casefold()
 
 
 def _watch():
@@ -146,39 +162,41 @@ class NTS_PG_entry(PropertyGroup):
 class NTS_Preferences(AddonPreferences):
     bl_idname = __package__
 
-    compact: BoolProperty(name="精简模式", default=True)
+    compact: BoolProperty(name="Compact", translation_context=CTX, default=True)
     groups: CollectionProperty(type=NTS_PG_entry)
     pins: CollectionProperty(type=NTS_PG_entry)
     group: StringProperty(default=_DEFAULT)
 
     def draw(self, context):
         layout = self.layout
-        layout.label(text="3D 视图顶部 → 插件架    |    Ctrl Alt N 快速搜索", icon='PLUGIN')
-        layout.label(text="精简模式保留内置标签、当前组固定项和一个临时标签。")
-        layout.label(text="切回全部显示或停用插件架，即可恢复原面板。")
+        layout.label(text=T("Search Tabs") + "    Ctrl + Alt + N", icon='PLUGIN')
+        layout.label_multiline(text=T("Keep built-in tabs, pinned tabs and one temporary tab"))
+        layout.label_multiline(text=T("Restore all tabs without losing pins"))
         _draw_modes(layout, self)
 
 
 class NTS_OT_control(Operator):
     bl_idname = "ntab_shelf.control"
-    bl_label = "管理侧栏标签"
+    bl_label = "Manage Tabs"
+    bl_translation_context = CTX
     bl_options = {'INTERNAL'}
 
-    action: EnumProperty(items=[
-        ('COMPACT', "精简", "只显示内置标签、固定项和一个临时标签"),
-        ('RESTORE', "全部显示", "恢复插件标签，保留固定项和分组"),
-        ('REFRESH', "刷新", "重新扫描当前已启用的插件面板"),
-        ('PIN', "固定", "在当前组固定或取消固定此标签"),
-        ('CLOSE', "收起", "收起临时标签"),
-        ('GROUP', "切换组", "切换到该组并进入精简模式"),
+    action: EnumProperty(translation_context=CTX, items=[
+        ('COMPACT', "Compact", "Keep built-in tabs, pinned tabs and one temporary tab"),
+        ('RESTORE', "Show All", "Restore all tabs without losing pins"),
+        ('REFRESH', "Refresh", "Refresh the list"),
+        ('PIN', "Pin", "Pin"),
+        ('CLOSE', "Close", "Close temporary tab"),
+        ('GROUP', "Switch Group", "Switch group and use compact mode"),
     ])
     target: StringProperty(options={'SKIP_SAVE'})
 
     @classmethod
     def description(cls, context, properties):
         if properties.action == 'PIN':
-            return ("取消固定 " if properties.target in _pins(_prefs()) else "固定到当前组  ") + properties.target
-        return cls.bl_rna.properties['action'].enum_items[properties.action].description
+            verb = "Unpin" if properties.target in _pins(_prefs()) else "Pin"
+            return tip(verb) + "  " + tab_name(properties.target)
+        return tip(cls.bl_rna.properties['action'].enum_items[properties.action].description)
 
     def execute(self, context):
         global _temporary, _notice
@@ -215,21 +233,25 @@ class NTS_OT_control(Operator):
             context.preferences.is_dirty = True
         _sync()
         if action == 'REFRESH':
-            self.report({'INFO'}, f"已找到 {len(_catalog)} 个插件标签")
+            if context.window_manager.nts_manager_open:
+                self.report({'INFO'}, T("Add-ons refreshed"))
+            else:
+                self.report({'INFO'}, T("Add-on Tabs") + f"  ·  {len(_catalog)}")
         return {'FINISHED'}
 
 
 class NTS_OT_new_group(Operator):
     bl_idname = "ntab_shelf.new_group"
-    bl_label = "新建固定组"
-    bl_description = "新建一组常用插件，例如建模、动作或导出"
+    bl_label = "New Group"
+    bl_translation_context = CTX
+    bl_description = "Create a group of pinned tabs"
     bl_options = {'INTERNAL'}
 
-    title: StringProperty(name="组名", maxlen=32, options={'SKIP_SAVE'})
-    copy_pins: BoolProperty(name="复制当前组的固定项", default=False, options={'SKIP_SAVE'})
+    title: StringProperty(name="Group Name", translation_context=CTX, maxlen=32, options={'SKIP_SAVE'})
+    copy_pins: BoolProperty(name="Copy current pins", translation_context=CTX, default=False, options={'SKIP_SAVE'})
 
     def invoke(self, context, event):
-        return context.window_manager.invoke_props_dialog(self, width=300)
+        return context.window_manager.invoke_props_dialog(self, width=320, title=T("New Group"), translate=False)
 
     def draw(self, context):
         col = self.layout.column()
@@ -240,8 +262,8 @@ class NTS_OT_new_group(Operator):
     def execute(self, context):
         prefs = _prefs()
         name = self.title.strip()
-        if not name or name == _DEFAULT or name in prefs.groups:
-            self.report({'WARNING'}, "请输入不重复的组名")
+        if not name or name in {_DEFAULT, _group_name(_DEFAULT)} or name in prefs.groups:
+            self.report({'WARNING'}, T("Enter a unique group name"))
             return {'CANCELLED'}
         prefs.groups.add().name = name
         if self.copy_pins:
@@ -254,13 +276,15 @@ class NTS_OT_new_group(Operator):
 
 class NTS_OT_delete_group(Operator):
     bl_idname = "ntab_shelf.delete_group"
-    bl_label = "删除当前固定组"
-    bl_description = "只删除此组及组内的固定记录，保留所有插件"
+    bl_label = "Delete Group"
+    bl_translation_context = CTX
+    bl_description = "Remove this group and its pins only"
     bl_options = {'INTERNAL'}
 
     def invoke(self, context, event):
         return context.window_manager.invoke_confirm(
-            self, event, title=f"删除「{_prefs().group}」？", message="只删除这个组的固定记录")
+            self, event, title=T("Delete Group") + " · " + _prefs().group,
+            message=T("Remove this group and its pins only"))
 
     def execute(self, context):
         prefs = _prefs()
@@ -284,23 +308,25 @@ def _button(layout, action, text="", icon='NONE', target="", active=False):
 
 class NTS_MT_groups(Menu):
     bl_idname = "NTS_MT_groups"
-    bl_label = "切换固定组"
+    bl_label = "Switch Group"
+    bl_translation_context = CTX
 
     def draw(self, context):
         prefs = _prefs()
         for name in [_DEFAULT] + [g.name for g in prefs.groups]:
             icon = 'CHECKMARK' if name == prefs.group else 'BLANK1'
-            _button(self.layout, 'GROUP', name, icon, name)
+            _button(self.layout, 'GROUP', _group_name(name), icon, name)
         self.layout.separator()
-        self.layout.operator("ntab_shelf.new_group", icon='ADD')
+        self.layout.operator("ntab_shelf.new_group", text=T("New Group"), icon='ADD')
         if prefs.group != _DEFAULT:
-            self.layout.operator("ntab_shelf.delete_group", icon='REMOVE')
+            self.layout.operator("ntab_shelf.delete_group", text=T("Delete Group"), icon='REMOVE')
 
 
 class NTS_OT_open(Operator):
     bl_idname = "ntab_shelf.open"
-    bl_label = "打开插件架"
-    bl_description = "打开右侧插件架，管理 N 面板标签"
+    bl_label = "Open NTab Shelf"
+    bl_translation_context = CTX
+    bl_description = "Manage Tabs"
 
     target: StringProperty(options={'SKIP_SAVE', 'HIDDEN'})
 
@@ -311,14 +337,14 @@ class NTS_OT_open(Operator):
     @classmethod
     def description(cls, context, properties):
         if properties.target:
-            return f"打开 {properties.target} 的原始标签。精简模式下未固定的标签会临时显示"
-        return cls.bl_description
+            return tip("Open original tab") + "  " + properties.target
+        return tip(cls.bl_description)
 
     def execute(self, context):
         _sync(force=False)
         name = self.target or panels.CATEGORY
         if name != panels.CATEGORY and name not in _catalog:
-            self.report({'WARNING'}, "此插件标签已不可用，请刷新")
+            self.report({'WARNING'}, T("Tab unavailable. Refresh the list."))
             return {'CANCELLED'}
         _open(context, name)
         return {'FINISHED'}
@@ -330,8 +356,9 @@ def _choices(self, context):
 
 class NTS_OT_find(Operator):
     bl_idname = "ntab_shelf.find"
-    bl_label = "搜索插件标签"
-    bl_description = "按名称快速打开插件的原始标签（Ctrl Alt N）"
+    bl_label = "Search Tabs"
+    bl_translation_context = CTX
+    bl_description = "Search tabs by name (Ctrl Alt N)"
     bl_property = "choice"
     choice: EnumProperty(items=_choices, options={'SKIP_SAVE', 'HIDDEN'})
 
@@ -343,10 +370,13 @@ class NTS_OT_find(Operator):
         # Keep references to enum strings alive until the next search.
         _sync(force=False)
         pinned = _pins(_prefs())
-        _search_items[:] = [(panels.CATEGORY, "插件架", "管理固定组和显示模式", 'PLUGIN', 0)]
+        _search_items[:] = [(panels.CATEGORY, T("NTab Shelf"), tip("Manage Tabs"), 'PLUGIN', 0)]
         for i, name in enumerate(sorted(_catalog, key=lambda n: (n not in pinned, n.casefold())), 1):
             icon = 'PINNED' if name in pinned else 'MENU_PANEL'
-            _search_items.append((name, name, "打开插件标签", icon, i))
+            label = tab_name(name)
+            if label != name:
+                label += " · " + name
+            _search_items.append((name, label, tip("Open original tab"), icon, i))
         context.window_manager.invoke_search_popup(self)
         return {'INTERFACE'}
 
@@ -358,15 +388,15 @@ class NTS_OT_find(Operator):
 def _draw_modes(layout, prefs):
     row = layout.row(align=True)
     row.scale_y = 1.15
-    _button(row, 'COMPACT', "精简", 'SOLO_ON', active=prefs.compact)
-    _button(row, 'RESTORE', "全部显示", 'HIDE_OFF', active=not prefs.compact)
+    _button(row, 'COMPACT', T("Compact"), 'SOLO_ON', active=prefs.compact)
+    _button(row, 'RESTORE', T("Show All"), 'HIDE_OFF', active=not prefs.compact)
     _button(row, 'REFRESH', icon='FILE_REFRESH')
 
 
 def _draw_item(layout, name, *, pinned=False, temporary=False):
     row = layout.row(align=True)
     icon = 'ERROR' if name in _unsupported else ('HIDE_OFF' if temporary else 'MENU_PANEL')
-    op = row.operator('ntab_shelf.open', text=name, icon=icon, translate=False, depress=temporary)
+    op = row.operator('ntab_shelf.open', text=tab_name(name), icon=icon, translate=False, depress=temporary)
     op.target = name
     _button(row, 'PIN', icon='PINNED' if pinned else 'UNPINNED', target=name, active=pinned)
     if temporary:
@@ -374,7 +404,8 @@ def _draw_item(layout, name, *, pinned=False, temporary=False):
 
 
 class VIEW3D_PT_ntab_shelf(Panel):
-    bl_label = "插件架"
+    bl_label = "NTab Shelf"
+    bl_translation_context = CTX
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = panels.CATEGORY
@@ -383,7 +414,12 @@ class VIEW3D_PT_ntab_shelf(Panel):
         self.layout.label(text="", icon='PLUGIN')
 
     def draw_header_preset(self, context):
-        self.layout.operator("ntab_shelf.find", text="", icon='VIEWZOOM')
+        row = self.layout.row(align=True)
+        opened = context.window_manager.nts_manager_open
+        row.operator("ntab_shelf.manager", text=T("Back to Tabs" if opened else "Add-ons"), translate=False,
+                     icon='BACK' if opened else 'PREFERENCES', depress=opened)
+        if not opened:
+            row.operator("ntab_shelf.find", text="", icon='VIEWZOOM')
 
     def draw(self, context):
         layout = self.layout
@@ -391,48 +427,55 @@ class VIEW3D_PT_ntab_shelf(Panel):
         if not prefs:
             return
         wm = context.window_manager
+        if wm.nts_manager_open:
+            manager.draw(layout, context)
+            return
         pins = _pins(prefs).intersection(_catalog)
         _draw_modes(layout, prefs)
         row = layout.row(align=True)
-        row.menu('NTS_MT_groups', text=f"{prefs.group}  ·  {len(pins)} 个固定",
+        row.menu('NTS_MT_groups', text=f"{_group_name(prefs.group)}  ·  {len(pins)} {T('pinned')}",
                  icon='BOOKMARKS', translate=False)
         row.operator("ntab_shelf.new_group", text="", icon='ADD')
         layout.separator(factor=0.5)
-        layout.prop(wm, 'nts_query', text="", icon='VIEWZOOM', placeholder="搜索标签或面板")
+        layout.prop(wm, 'nts_query', text="", icon='VIEWZOOM', placeholder=T("Search tabs or panels"))
         if _notice:
             box = layout.box()
-            box.label(text=f"{_notice} 暂不可见", icon='INFO')
-            box.label(text="请检查当前模式和选中对象")
+            box.label_multiline(text=T("Unavailable") + " · " + tab_name(_notice), icon='INFO')
+            box.label_multiline(text=T("Check the mode and selection"))
         if _unsupported:
-            layout.label(text="警告标记的标签保留原样", icon='ERROR')
+            layout.label_multiline(text=T("Marked tabs are unchanged"), icon='ERROR')
         terms = wm.nts_query.casefold().split()
-        names = sorted((name for name, words in _catalog.items()
-                        if all(t in words for t in terms)), key=str.casefold)
+        names = []
+        for name in _catalog:
+            words = _search_words(name) if terms else ""
+            if all(t in words for t in terms):
+                names.append(name)
+        names.sort(key=lambda n: tab_name(n).casefold())
         if not names:
-            layout.label(text="没有匹配的标签" if terms else "暂无独立插件标签", icon='INFO')
+            layout.label(text=T("No matching tabs" if terms else "No add-on tabs"), icon='INFO')
             return
         if _temporary in names:
-            layout.label(text="临时打开")
+            layout.label(text=T("Temporary"))
             _draw_item(layout, _temporary, temporary=True)
         fixed = [n for n in names if n in pins]
         if fixed:
-            layout.label(text="已固定")
+            layout.label(text=T("Pinned"))
             col = layout.column(align=True)
             for name in fixed:
                 _draw_item(col, name, pinned=True)
         others = [n for n in names if n not in pins and n != _temporary]
         if others:
-            layout.label(text=f"插件标签  ·  {len(others)}")
+            layout.label(text=T("Add-on Tabs") + f"  ·  {len(others)}")
             col = layout.column(align=True)
             for name in others:
                 _draw_item(col, name)
         layout.separator(factor=0.5)
-        layout.label(text="点名称打开，点图钉固定", icon='INFO')
+        layout.label_multiline(text=T("Click a name to open it. Pin to keep it."), icon='INFO')
 
 
 def _header(self, context):
     row = self.layout.row(align=True)
-    row.operator('ntab_shelf.open', text="插件架", icon='PLUGIN')
+    row.operator('ntab_shelf.open', text=T("NTab Shelf"), icon='PLUGIN', translate=False)
     row.operator('ntab_shelf.find', text="", icon='VIEWZOOM')
 
 
@@ -442,10 +485,12 @@ _CLASSES = (NTS_PG_entry, NTS_Preferences, NTS_OT_control, NTS_OT_new_group,
 
 
 def register():
+    i18n.register()
+    manager.register()
     for cls in _CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.WindowManager.nts_query = StringProperty(
-        name="搜索标签或面板", options={'SKIP_SAVE', 'TEXTEDIT_UPDATE'})
+        name="Search tabs or panels", translation_context=CTX, options={'SKIP_SAVE', 'TEXTEDIT_UPDATE'})
     bpy.types.VIEW3D_MT_editor_menus.append(_header)
     kc = bpy.context.window_manager.keyconfigs.addon
     if kc:
@@ -468,6 +513,8 @@ def unregister():
     del bpy.types.WindowManager.nts_query
     for cls in reversed(_CLASSES):
         bpy.utils.unregister_class(cls)
+    manager.unregister()
+    i18n.unregister()
     _catalog.clear()
     _unsupported.clear()
     _search_items.clear()

@@ -7,7 +7,7 @@ import traceback
 import bpy
 
 
-CATEGORY = "插件架"
+CATEGORY = "NTab Shelf"
 _PROTECTED = {"", "Item", "Tool", "View", "Animation", CATEGORY}
 _MISSING = object()
 _hooks = {}
